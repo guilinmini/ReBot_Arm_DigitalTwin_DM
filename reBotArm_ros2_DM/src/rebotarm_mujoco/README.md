@@ -26,12 +26,18 @@ marker overlay. Raw sensor output is published as `sensor_msgs/Image` (`rgb8`)
 on `/rebotarm/mujoco/overhead_rgb/image_raw` and `sensor_msgs/CameraInfo` on
 `/rebotarm/mujoco/overhead_rgb/camera_info`.
 
+For tabletop experiments, add `scene:=g` and use a separate simulation ROS
+domain. Named bench scenes disable the fake driver and wait for external
+commands on `/rebotarm/mujoco/joint_targets` (reliable JointState, radians
+and single-finger metres). Use `use_joint_gui:=true` for optional sliders.
+Press R to reset. See [control interfaces and scenes (Chinese)](SCENES_zh.md).
+
 Available launch arguments:
 
 | Argument | Default | Purpose |
 | --- | --- | --- |
 | `use_rviz` | `true` | Open RViz with the robot and RGB image |
-| `use_joint_gui` | `true` | Open the joint command sliders |
+| `use_joint_gui` | `auto` | Open the sliders by default only for `scene:=default` |
 | `open_viewer` | `true` | Open the MuJoCo viewer |
 | `use_camera` | `true` | Publish raw RGB images and camera calibration |
 | `use_color_detector` | `false` | Optionally run color detection when the camera is enabled |
@@ -45,7 +51,7 @@ For a run without GUI windows:
 ros2 launch rebotarm_mujoco simulation.launch.py use_rviz:=false open_viewer:=false use_joint_gui:=false
 ```
 
-In the unified launch, the sliders use `publish_mode:=commands` and publish
+In the default scene, the sliders use `publish_mode:=commands` and publish
 `JointMotorCmd` messages through the fake driver. Only the fake driver publishes
 `/rebotarm/joint_states`; MuJoCo publishes the physical feedback on
 `/rebotarm/mujoco/physics_joint_states`, which feeds the robot TF publisher and

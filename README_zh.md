@@ -300,6 +300,16 @@ ros2 launch rebotarm_mujoco simulation.launch.py use_camera:=false
 
 原有 `scripts/start_rebot_mujoco_all.sh` 和 `./rebotarm start sim` 仍可用于原来的脚本启动方式。
 
+### 7. 两指夹爪桌面实验
+
+在已加载环境的 ROS 工作空间内，启动标准方块场景，等待外部算法控制。仿真和算法使用同一个独立 ROS 域。
+
+```bash
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=73 ros2 launch rebotarm_mujoco simulation.launch.py scene:=g use_rviz:=false
+```
+
+向 `/rebotarm/mujoco/joint_targets` 发送关节和夹爪目标。按 R 重置，追加 `use_joint_gui:=true` 可手动操作。另有三色物体、易碎物、移动假手和棋盘格，详见[场景、控制接口和数据记录](reBotArm_ros2_DM/src/rebotarm_mujoco/SCENES_zh.md)。
+
 ## ROS 2 接口
 
 ### Topics

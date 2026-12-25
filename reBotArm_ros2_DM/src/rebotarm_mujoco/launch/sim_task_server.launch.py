@@ -4,6 +4,8 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
+from rebotarm_mujoco.bench_scenes import launch_parameters
+
 
 def generate_launch_description():
     mujoco_share = FindPackageShare("rebotarm_mujoco")
@@ -36,7 +38,7 @@ def generate_launch_description():
                     [mujoco_share, "config", "joint_map_kinematic.yaml"]
                 ),
             ),
-            DeclareLaunchArgument("joint_state_topic", default_value="/rebotarm/joint_states"),
+            DeclareLaunchArgument("joint_state_topic", default_value=""),
             DeclareLaunchArgument("target_pose_topic", default_value="/rebotarm/mujoco/target_pose"),
             DeclareLaunchArgument("command_hz", default_value="60.0"),
             DeclareLaunchArgument("record_hz", default_value="30.0"),
@@ -53,6 +55,7 @@ def generate_launch_description():
                 parameters=[
                     {
                         "arm_namespace": arm_namespace,
+                        **launch_parameters(),
                         "model_path": model_path,
                         "joint_map_file": joint_map_file,
                         "joint_state_topic": joint_state_topic,

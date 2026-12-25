@@ -12,6 +12,8 @@ from rebotarm_msgs.msg import ArmStatus, JointMotorCmd
 from sensor_msgs.msg import JointState
 from std_srvs.srv import Trigger
 
+from .bench_scenes import JOINT_TARGETS
+
 
 @dataclass(frozen=True)
 class SliderSpec:
@@ -52,8 +54,11 @@ class JointSliderGui(Node):
             self.get_parameter("arm_namespace").value or "rebotarm"
         ).strip("/")
         publish_mode = str(self.get_parameter("publish_mode").value)
-        if publish_mode not in ("joint_states", "commands"):
-            raise ValueError("publish_mode must be 'joint_states' or 'commands'")
+        if publish_mode not in ("joint_states", "commands", "simulation"):
+            raise ValueError(f"Unknown publish_mode: {publish_mode}")
+        self.simulation = publish_mode == "simulation"
+        if self.simulation:
+            self.topic = JOINT_TARGETS
         self.command_mode = publish_mode == "commands"
         self.command_publishers = {}
         if self.command_mode:
@@ -64,33 +69,34 @@ class JointSliderGui(Node):
                 )
         else:
             self.publisher = self.create_publisher(JointState, self.topic, 10)
-        self.gc_start_client = self.create_client(
-            Trigger,
-            f"/{self.arm_namespace}/gravity_compensation/start",
-        )
-        self.gc_stop_client = self.create_client(
-            Trigger,
-            f"/{self.arm_namespace}/gravity_compensation/stop",
-        )
-        self.gc_status_client = self.create_client(
-            Trigger,
-            f"/{self.arm_namespace}/gravity_compensation/status",
-        )
-        latched_qos = QoSProfile(
-            depth=1,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-            reliability=ReliabilityPolicy.RELIABLE,
-        )
-        self.create_subscription(
-            ArmStatus,
-            f"/{self.arm_namespace}/arm_status",
-            self._arm_status_callback,
-            latched_qos,
-        )
+        if not self.simulation:
+            self.gc_start_client = self.create_client(
+                Trigger,
+                f"/{self.arm_namespace}/gravity_compensation/start",
+            )
+            self.gc_stop_client = self.create_client(
+                Trigger,
+                f"/{self.arm_namespace}/gravity_compensation/stop",
+            )
+            self.gc_status_client = self.create_client(
+                Trigger,
+                f"/{self.arm_namespace}/gravity_compensation/status",
+            )
+            latched_qos = QoSProfile(
+                depth=1,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                reliability=ReliabilityPolicy.RELIABLE,
+            )
+            self.create_subscription(
+                ArmStatus,
+                f"/{self.arm_namespace}/arm_status",
+                self._arm_status_callback,
+                latched_qos,
+            )
 
         self.root = tk.Tk()
         self.root.report_callback_exception = self._handle_callback_exception
-        self.root.title("reBotArm 仿真关节控制" if self.command_mode else "reBotArm real2sim 关节滑块")
+        self.root.title("reBotArm 仿真关节控制" if self.command_mode or self.simulation else "reBotArm real2sim 关节滑块")
         self.root.geometry("760x590")
         self.root.minsize(680, 530)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -99,12 +105,12 @@ class JointSliderGui(Node):
         self.value_labels: dict[str, ttk.Label] = {}
         # Commands are sent when a slider changes; do not continuously override
         # trajectories or web commands with the sliders' last positions.
-        self.continuous_publish = tk.BooleanVar(value=not self.command_mode)
+        self.continuous_publish = tk.BooleanVar(value=publish_mode == "joint_states")
         self.status_text = tk.StringVar()
         self.gc_status_text = tk.StringVar(value="重力补偿：未查询")
 
         self._build_ui()
-        if not self.command_mode:
+        if publish_mode == "joint_states":
             self._publish_once()
         self._schedule_publish()
         self._schedule_ros_spin()
@@ -126,7 +132,7 @@ class JointSliderGui(Node):
             header,
             text=(
                 "仿真控制：拖动滑块立即发送关节指令；夹爪数值为单侧行程"
-                if self.command_mode
+                if self.command_mode or self.simulation
                 else f"发布话题：{self.topic}    频率：{self.publish_hz:.1f} Hz"
             ),
         )
@@ -189,6 +195,16 @@ class JointSliderGui(Node):
             variable=self.continuous_publish,
         ).grid(row=0, column=5, padx=8)
 
+        if not self.simulation:
+            self._build_gravity_controls()
+
+        footer = ttk.Frame(self.root, padding=(16, 0, 16, 14))
+        footer.grid(row=4, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        self.status_text.set("就绪")
+        ttk.Label(footer, textvariable=self.status_text).grid(row=0, column=0, sticky="w")
+
+    def _build_gravity_controls(self) -> None:
         gravity = ttk.LabelFrame(self.root, text="重力补偿", padding=(16, 8, 16, 10))
         gravity.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 8))
         gravity.columnconfigure(3, weight=1)
@@ -215,15 +231,9 @@ class JointSliderGui(Node):
             padx=(14, 0),
         )
 
-        footer = ttk.Frame(self.root, padding=(16, 0, 16, 14))
-        footer.grid(row=4, column=0, sticky="ew")
-        footer.columnconfigure(0, weight=1)
-        self.status_text.set("就绪")
-        ttk.Label(footer, textvariable=self.status_text).grid(row=0, column=0, sticky="w")
-
     def _on_slider_change(self, spec: SliderSpec) -> None:
         self._refresh_value_label(spec)
-        if self.command_mode:
+        if self.command_mode or self.simulation:
             self._publish_joint_command(spec)
         elif not self.continuous_publish.get():
             self.status_text.set("滑块已改变，点击“发布一次”发送当前姿态")
@@ -271,6 +281,12 @@ class JointSliderGui(Node):
 
     def _publish_joint_command(self, spec: SliderSpec) -> None:
         value = float(self.values[spec.name].get())
+        if self.simulation:
+            msg = JointState(name=[spec.name], position=[value])
+            msg.header.stamp = self.get_clock().now().to_msg()
+            self.publisher.publish(msg)
+            self.status_text.set(f"已发送 {spec.name} 到仿真环境")
+            return
         msg = JointMotorCmd()
         msg.stamp = self.get_clock().now().to_msg()
         msg.mode = JointMotorCmd.MODE_POS_VEL
@@ -292,7 +308,7 @@ class JointSliderGui(Node):
     def set_gripper(self, value: float) -> None:
         self.values["finger_left"].set(value)
         self._refresh_value_label(SLIDERS[-1])
-        if self.command_mode:
+        if self.command_mode or self.simulation:
             self._publish_joint_command(SLIDERS[-1])
         else:
             self._publish_once()

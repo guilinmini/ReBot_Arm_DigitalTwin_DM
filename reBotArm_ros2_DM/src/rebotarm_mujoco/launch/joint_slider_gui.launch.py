@@ -18,8 +18,8 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "publish_mode",
                 default_value="joint_states",
-                choices=["joint_states", "commands"],
-                description="Publish poses directly, or send commands through the fake driver.",
+                choices=["joint_states", "commands", "simulation"],
+                description="Publish poses, fake driver commands, or simulation-only joint targets.",
             ),
             Node(
                 package="rebotarm_mujoco",

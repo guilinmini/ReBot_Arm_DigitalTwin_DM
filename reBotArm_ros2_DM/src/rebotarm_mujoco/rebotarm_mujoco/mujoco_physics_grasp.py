@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime
 import json
+import math
 from pathlib import Path
 import threading
 
@@ -12,9 +14,13 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import JointState
-from std_msgs.msg import String
+from std_msgs.msg import Empty, String
+from std_srvs.srv import Trigger
 
+from .bench_runtime import BenchTrial
+from .bench_scenes import JOINT_TARGETS, PHYSICS_STATES, Scene
 from .real2sim_sync import JointMapping, MujocoReal2Sim, _DEFAULT_GRASP_OBJECTS
 
 
@@ -63,10 +69,12 @@ class MujocoPhysicsGrasp(Node):
     def __init__(self) -> None:
         super().__init__("mujoco_physics_grasp")
 
+        self.scene = Scene.from_node(self)
         self.declare_parameter("model_path", "")
         self.declare_parameter("joint_map_file", "")
-        self.declare_parameter("target_joint_state_topic", "/rebotarm/joint_states")
-        self.declare_parameter("sim_joint_state_topic", "/rebotarm/mujoco/physics_joint_states")
+        self.direct = self.scene.name != "default"
+        self.declare_parameter("target_joint_state_topic", "")
+        self.declare_parameter("sim_joint_state_topic", PHYSICS_STATES)
         self.declare_parameter("object_states_topic", "/rebotarm/mujoco/object_states")
         self.declare_parameter("object_names", _DEFAULT_GRASP_OBJECTS)
         self.declare_parameter("open_viewer", True)
@@ -89,7 +97,9 @@ class MujocoPhysicsGrasp(Node):
             "config",
             "joint_map_kinematic.yaml",
         )
-        self.target_topic = str(self.get_parameter("target_joint_state_topic").value)
+        self.target_topic = self.get_parameter("target_joint_state_topic").value or (
+            JOINT_TARGETS if self.direct else "/rebotarm/joint_states"
+        )
         self.sim_topic = str(self.get_parameter("sim_joint_state_topic").value)
         self.object_states_topic = str(self.get_parameter("object_states_topic").value)
         self.object_names = [
@@ -97,6 +107,8 @@ class MujocoPhysicsGrasp(Node):
             for name in str(self.get_parameter("object_names").value or _DEFAULT_GRASP_OBJECTS).split(",")
             if name.strip()
         ]
+        if self.scene.name != "default":
+            self.object_names = list(self.scene.objects)
         self.open_viewer = MujocoReal2Sim._as_bool(self.get_parameter("open_viewer").value)
         self.control_hz = max(float(self.get_parameter("control_hz").value), 1.0)
         self.publish_hz = max(float(self.get_parameter("publish_hz").value), 1.0)
@@ -107,7 +119,7 @@ class MujocoPhysicsGrasp(Node):
         self.gripper_kd = max(float(self.get_parameter("gripper_kd").value), 0.0)
         self.gripper_force_limit = max(float(self.get_parameter("gripper_force_limit").value), 0.0)
 
-        self.model = MujocoReal2Sim._load_mujoco_model(self.model_path)
+        self.model = MujocoReal2Sim._load_mujoco_model(self.model_path, self.scene)
         self.data = mujoco.MjData(self.model)
         self.gravity_data = mujoco.MjData(self.model)
         self.joint_map = MujocoReal2Sim._load_joint_map(joint_map_path)
@@ -122,12 +134,31 @@ class MujocoPhysicsGrasp(Node):
 
         self.sim_pub = self.create_publisher(JointState, self.sim_topic, qos_profile_sensor_data)
         self.object_pub = self.create_publisher(String, self.object_states_topic, 10)
-        self.create_subscription(
-            JointState,
-            self.target_topic,
-            self._target_callback,
-            qos_profile_sensor_data,
-        )
+        self._reset_ns = 0
+        if self.direct:
+            self.tcp_pub = self.create_publisher(PoseStamped, "/rebotarm/mujoco/tcp_pose", 10)
+            self.reset_pub = self.create_publisher(Empty, "/rebotarm/mujoco/scene_reset", 10)
+            self.create_service(Trigger, "/rebotarm/mujoco/reset_scene", self._reset_scene)
+        item = self.declare_parameter("item", "auto").value
+        threshold = self.declare_parameter("break_force_n", 10.0).value
+        directory = self.declare_parameter("record_dir", "").value
+        self._record = None
+        self._trial_id = 0
+        self._reset_requested = threading.Event()
+        self.trial = None
+        if self.scene.objects:
+            mujoco.mj_forward(self.model, self.data)
+            self.trial = BenchTrial(self.scene, self.model, self.data, item, threshold)
+            if directory:
+                folder = Path(directory).expanduser()
+                folder.mkdir(parents=True, exist_ok=True)
+                filename = datetime.now().strftime(f"sim_{self.scene.name}_%Y%m%d_%H%M%S_%f.jsonl")
+                self._record = (folder / filename).open("x", encoding="utf-8", buffering=1)
+                self.get_logger().info(f"Recording simulation in {self._record.name}")
+        elif directory:
+            raise ValueError("record_dir requires a tabletop task scene")
+        self.create_subscription(JointState, self.target_topic, self._target_callback,
+                                 10 if self.direct else qos_profile_sensor_data)
         self.create_timer(1.0 / self.control_hz, self._control_timer)
         self.create_timer(1.0 / self.publish_hz, self._publish_timer)
 
@@ -209,12 +240,38 @@ class MujocoPhysicsGrasp(Node):
     def _open_viewer_window(self) -> None:
         import mujoco.viewer
 
-        self._viewer = mujoco.viewer.launch_passive(self.model, self.data)
+        def keypress(key):
+            if key == ord("R") and self.direct:
+                self._reset_requested.set()
+
+        original_ui = self.scene.name == "default"
+        self._viewer = mujoco.viewer.launch_passive(
+            self.model, self.data, key_callback=keypress,
+            show_left_ui=original_ui, show_right_ui=original_ui,
+        )
+        if self.scene.name != "default":
+            with self._viewer.lock():
+                self._viewer.cam.lookat[:] = [.30, 0, .18]
+                self._viewer.cam.azimuth = 126
+                self._viewer.cam.elevation = -34
+                self._viewer.cam.distance = 1.09
         self._viewer.sync()
 
     def _target_callback(self, msg: JointState) -> None:
         if not msg.name or not msg.position:
             return
+        if self.direct:
+            stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+            if stamp and stamp < self._reset_ns:
+                return
+            if (len(msg.name) != len(msg.position)
+                    or len(msg.velocity) not in (0, len(msg.name))
+                    or len(set(msg.name)) != len(msg.name)
+                    or not set(msg.name).issubset(_CONTROLLED_ROS_JOINTS)
+                    or not all(math.isfinite(v) for v in (*msg.position, *msg.velocity))):
+                self.get_logger().warn("Rejected malformed simulation joint target",
+                                       throttle_duration_sec=2.)
+                return
         name_to_index = {name: index for index, name in enumerate(msg.name)}
         with self._lock:
             for index, joint in enumerate(self.joints):
@@ -222,10 +279,36 @@ class MujocoPhysicsGrasp(Node):
                 if msg_index is None or msg_index >= len(msg.position):
                     continue
                 self._target_q[index] = joint.ros_to_mujoco_position(msg.position[msg_index])
+                self._target_qd[index] = 0.0
                 if msg_index < len(msg.velocity):
                     self._target_qd[index] = joint.ros_to_mujoco_velocity(msg.velocity[msg_index])
 
+    def _restart(self) -> None:
+        viewer_lock = self._viewer.lock() if self._viewer is not None else nullcontext()
+        with viewer_lock:
+            mujoco.mj_resetData(self.model, self.data)
+            mujoco.mj_forward(self.model, self.data)
+            self._reset_ns = self.get_clock().now().nanoseconds
+            self._target_q[:] = [self.data.qpos[j.qpos_addr] for j in self.joints]
+            self._target_qd.fill(0)
+            self._last_tau.fill(0)
+            if self.trial is not None:
+                self.trial.reset()
+            self._trial_id += 1
+        self.reset_pub.publish(Empty())
+        if self._record:
+            self._record.flush()
+
+    def _reset_scene(self, request, response):
+        self._restart()
+        response.success = True
+        response.message = f"Reset {self.scene.name} trial {self._trial_id}, seed {self.scene.seed}"
+        return response
+
     def _control_timer(self) -> None:
+        if self._reset_requested.is_set():
+            self._reset_requested.clear()
+            self._restart()
         if self._viewer is not None and not self._viewer.is_running():
             self.get_logger().info("MuJoCo physics viewer closed")
             rclpy.shutdown()
@@ -233,6 +316,8 @@ class MujocoPhysicsGrasp(Node):
 
         viewer_lock = self._viewer.lock() if self._viewer is not None else nullcontext()
         with viewer_lock:
+            if self.trial is not None:
+                self.trial.before_step()
             with self._lock:
                 target_q = self._target_q.copy()
                 target_qd = self._target_qd.copy()
@@ -249,6 +334,8 @@ class MujocoPhysicsGrasp(Node):
                 self.data.qfrc_applied[joint.dof_addr] = tau
                 self._last_tau[index] = tau
             mujoco.mj_step(self.model, self.data)
+            if self.trial is not None:
+                self.trial.measure()
 
     def _publish_timer(self) -> None:
         stamp = self.get_clock().now().to_msg()
@@ -269,9 +356,24 @@ class MujocoPhysicsGrasp(Node):
         msg.velocity = velocities
         msg.effort = efforts
         self.sim_pub.publish(msg)
+        if self.direct:
+            # mj_step leaves site transforms at the start of the step.
+            mujoco.mj_fwdPosition(self.model, self.data)
+            site = self.data.site("tcp")
+            pose = PoseStamped()
+            pose.header.stamp = stamp
+            pose.header.frame_id = "base_link"
+            xyz, rot = pose.pose.position, pose.pose.orientation
+            xyz.x, xyz.y, xyz.z = site.xpos.tolist()
+            quat = np.empty(4)
+            mujoco.mju_mat2Quat(quat, site.xmat)
+            rot.w, rot.x, rot.y, rot.z = quat.tolist()
+            self.tcp_pub.publish(pose)
         self._publish_object_states(stamp)
 
         if self._viewer is not None and self._viewer.is_running():
+            if self.trial is not None and hasattr(self._viewer, "set_texts"):
+                self._viewer.set_texts((None, mujoco.mjtGridPos.mjGRID_TOPRIGHT, self.trial.overlay(), None))
             self._viewer.sync()
 
     def _publish_object_states(self, stamp) -> None:
@@ -285,17 +387,30 @@ class MujocoPhysicsGrasp(Node):
                     "quat_wxyz": [float(value) for value in qpos[3:7]],
                 }
             )
+            if self.trial is not None:
+                objects[-1]["goal_xyz_m"] = self.data.site(name+"_goal").xpos.tolist()
+        payload = {
+            "stamp": {"sec": int(stamp.sec), "nanosec": int(stamp.nanosec)},
+            "objects": objects,
+        }
+        if self.direct:
+            payload.update(trial_id=self._trial_id, scene=self.scene.name,
+                           source="sim", sim_time_s=self.data.time)
+        if self.trial is not None:
+            payload.update(self.trial.snapshot())
+            if self._record:
+                row = dict(payload, config=asdict(self.scene),
+                           joint_names=[j.mujoco for j in self.joints],
+                           target=self._target_q.tolist(),
+                           actual=[float(self.data.qpos[j.qpos_addr]) for j in self.joints])
+                self._record.write(json.dumps(row) + "\n")
         msg = String()
-        msg.data = json.dumps(
-            {
-                "stamp": {"sec": int(stamp.sec), "nanosec": int(stamp.nanosec)},
-                "objects": objects,
-            },
-            ensure_ascii=False,
-        )
+        msg.data = json.dumps(payload, ensure_ascii=False)
         self.object_pub.publish(msg)
 
     def close(self) -> None:
+        if self._record:
+            self._record.close()
         if self._viewer is not None:
             self._viewer.close()
             self._viewer = None

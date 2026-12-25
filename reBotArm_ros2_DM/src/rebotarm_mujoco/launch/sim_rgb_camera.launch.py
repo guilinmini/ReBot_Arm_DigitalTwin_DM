@@ -4,6 +4,8 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
+from rebotarm_mujoco.bench_scenes import launch_parameters
+
 
 def generate_launch_description():
     mujoco_share = FindPackageShare("rebotarm_mujoco")
@@ -62,6 +64,7 @@ def generate_launch_description():
                 parameters=[
                     {
                         "arm_namespace": arm_namespace,
+                        **launch_parameters(),
                         "model_path": model_path,
                         "joint_map_file": joint_map_file,
                         "joint_state_topic": joint_state_topic,

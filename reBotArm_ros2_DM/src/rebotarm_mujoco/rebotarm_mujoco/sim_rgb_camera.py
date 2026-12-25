@@ -15,6 +15,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import String
 
+from .bench_scenes import Scene
 from .real2sim_sync import (
     JointMapping,
     MujocoReal2Sim,
@@ -42,6 +43,7 @@ class MujocoSimRgbCamera(Node):
         super().__init__("mujoco_sim_rgb_camera")
 
         self.declare_parameter("arm_namespace", "rebotarm")
+        self.scene = Scene.from_node(self)
         self.declare_parameter("model_path", "")
         self.declare_parameter("joint_map_file", "")
         self.declare_parameter("joint_state_topic", "/rebotarm/joint_states")
@@ -124,7 +126,7 @@ class MujocoSimRgbCamera(Node):
             "joint_map_kinematic.yaml",
         )
 
-        self.model = MujocoReal2Sim._load_mujoco_model(self.model_path)
+        self.model = MujocoReal2Sim._load_mujoco_model(self.model_path, self.scene)
         self.data = mujoco.MjData(self.model)
         self.joint_map = MujocoReal2Sim._load_joint_map(joint_map_path)
         self.qpos_targets = self._build_qpos_targets()
@@ -165,7 +167,8 @@ class MujocoSimRgbCamera(Node):
         self.finger_left_qpos_addr = self._joint_qpos_addr("finger_left")
         self.finger_right_qpos_addr = self._joint_qpos_addr("finger_right")
         self.virtual_grasp_objects = self._build_virtual_grasp_objects(
-            str(self.get_parameter("virtual_grasp_objects").value or _DEFAULT_GRASP_OBJECTS)
+            ",".join(self.scene.objects) if self.scene.name != "default"
+            else str(self.get_parameter("virtual_grasp_objects").value or _DEFAULT_GRASP_OBJECTS)
         )
         self.object_qpos_by_name = {
             obj.name: obj.qpos_addr for obj in self.virtual_grasp_objects
@@ -426,6 +429,8 @@ class MujocoSimRgbCamera(Node):
             return
 
         with self._lock:
+            if self.scene.name == "t2" and "hand_x_m" in payload:
+                self.data.mocap_pos[self._find_mocap_id("dummy_hand"), 0] = float(payload["hand_x_m"])
             for item in objects:
                 if not isinstance(item, dict):
                     continue

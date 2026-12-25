@@ -28,6 +28,7 @@ def generate_launch_description():
 
     return LaunchDescription(
         [
+            DeclareLaunchArgument("use_fake_driver", default_value="true"),
             DeclareLaunchArgument("arm_namespace", default_value="rebotarm"),
             DeclareLaunchArgument("joint_state_rate", default_value="100.0"),
             DeclareLaunchArgument("max_joint_speed", default_value="1.8"),
@@ -44,6 +45,7 @@ def generate_launch_description():
             Node(
                 package="rebotarmcontroller",
                 executable="FakeReBotArmDriver",
+                condition=IfCondition(LaunchConfiguration("use_fake_driver")),
                 name="fake_rebotarm_driver",
                 output="screen",
                 parameters=[

@@ -21,9 +21,11 @@ from rebotarm_msgs.action import MoveToPose
 from rebotarm_msgs.msg import JointMotorCmd
 from rebotarm_msgs.srv import MoveToPoseIK
 from sensor_msgs.msg import JointState
+from std_msgs.msg import Empty
 from std_srvs.srv import Trigger
 from trajectory_msgs.msg import JointTrajectoryPoint
 
+from .bench_scenes import JOINT_TARGETS, PHYSICS_STATES, Scene
 from .real2sim_sync import JointMapping, MujocoReal2Sim
 
 
@@ -68,9 +70,11 @@ class MujocoSimTaskServer(Node):
         self.callback_group = ReentrantCallbackGroup()
 
         self.declare_parameter("arm_namespace", "rebotarm")
+        self.scene = Scene.from_node(self)
         self.declare_parameter("model_path", "")
         self.declare_parameter("joint_map_file", "")
-        self.declare_parameter("joint_state_topic", "/rebotarm/joint_states")
+        self.direct = self.scene.name != "default"
+        self.declare_parameter("joint_state_topic", "")
         self.declare_parameter("target_pose_topic", "/rebotarm/mujoco/target_pose")
         self.declare_parameter("record_hz", 30.0)
         self.declare_parameter("command_hz", 60.0)
@@ -83,7 +87,9 @@ class MujocoSimTaskServer(Node):
         self.declare_parameter("records_dir", "")
 
         self.namespace = str(self.get_parameter("arm_namespace").value).strip("/")
-        self.joint_state_topic = str(self.get_parameter("joint_state_topic").value)
+        self.joint_state_topic = self.get_parameter("joint_state_topic").value or (
+            PHYSICS_STATES if self.direct else "/rebotarm/joint_states"
+        )
         self.target_pose_topic = str(self.get_parameter("target_pose_topic").value)
         self.record_hz = max(float(self.get_parameter("record_hz").value), 1.0)
         self.command_hz = max(float(self.get_parameter("command_hz").value), 5.0)
@@ -112,7 +118,7 @@ class MujocoSimTaskServer(Node):
             "config",
             "joint_map_kinematic.yaml",
         )
-        self.model = MujocoReal2Sim._load_mujoco_model(self.model_path)
+        self.model = MujocoReal2Sim._load_mujoco_model(self.model_path, self.scene)
         self.ik_data = mujoco.MjData(self.model)
         self.base_qpos = np.array(self.ik_data.qpos, dtype=np.float64)
         self.joint_map = MujocoReal2Sim._load_joint_map(joint_map_path)
@@ -123,14 +129,20 @@ class MujocoSimTaskServer(Node):
             raise RuntimeError(f"site 'tcp' was not found in {self.model_path}")
 
         reliable_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
-        self.command_pubs = {
-            name: self.create_publisher(
-                JointMotorCmd,
-                f"/{self.namespace}/joints/{name}/cmd",
-                reliable_qos,
-            )
-            for name in self.joint_names
-        }
+        if self.direct:
+            self.target_pub = self.create_publisher(JointState, JOINT_TARGETS, reliable_qos)
+            self.create_subscription(Empty, "/rebotarm/mujoco/scene_reset",
+                                     self._scene_reset, reliable_qos,
+                                     callback_group=self.callback_group)
+        else:
+            self.command_pubs = {
+                name: self.create_publisher(
+                    JointMotorCmd,
+                    f"/{self.namespace}/joints/{name}/cmd",
+                    reliable_qos,
+                )
+                for name in self.joint_names
+            }
         self.target_pose_pub = self.create_publisher(
             PoseStamped,
             self.target_pose_topic,
@@ -253,6 +265,11 @@ class MujocoSimTaskServer(Node):
             )
         return joints
 
+    def _scene_reset(self, _msg):
+        self._replay_cancel.set()
+        with self._lock:
+            self._current_q.fill(0.)
+
     def _accept_goal(self, _goal_request):
         return GoalResponse.ACCEPT
 
@@ -305,6 +322,8 @@ class MujocoSimTaskServer(Node):
         return response
 
     def _execute_move_to_pose(self, goal_handle):
+        self._replay_cancel.clear()
+        command_stamp = self.get_clock().now().to_msg()
         goal = goal_handle.request
         result = MoveToPose.Result()
         target = self._pose_to_xyz(goal.target_pose)
@@ -318,7 +337,7 @@ class MujocoSimTaskServer(Node):
             goal_handle.abort()
             result.success = False
             result.message = f"IK failed, error={error * 1000:.1f} mm, orient={orientation_error:.3f}"
-            result.final_pose = self._pose_from_xyz(self._fk(start_q))
+            result.final_pose = self._tool_pose(start_q)
             return result
 
         duration = max(float(goal.duration), 0.2)
@@ -326,14 +345,18 @@ class MujocoSimTaskServer(Node):
             [start_q, solution],
             [0.0, duration],
             goal_handle=goal_handle,
+            command_stamp=command_stamp,
             feedback_type=MoveToPose,
         )
         final_q = self._current_positions()
-        result.final_pose = self._pose_from_xyz(self._fk(final_q))
+        result.final_pose = self._tool_pose(final_q)
         if not ok:
-            goal_handle.canceled()
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+            else:
+                goal_handle.abort()
             result.success = False
-            result.message = "canceled"
+            result.message = "motion interrupted or joint target not reached"
             return result
 
         goal_handle.succeed()
@@ -342,6 +365,8 @@ class MujocoSimTaskServer(Node):
         return result
 
     def _execute_follow_joint_trajectory(self, goal_handle):
+        self._replay_cancel.clear()
+        command_stamp = self.get_clock().now().to_msg()
         result = FollowJointTrajectory.Result()
         trajectory = goal_handle.request.trajectory
         if not trajectory.joint_names or not trajectory.points:
@@ -365,13 +390,17 @@ class MujocoSimTaskServer(Node):
             qs,
             times,
             goal_handle=goal_handle,
+            command_stamp=command_stamp,
             feedback_type=FollowJointTrajectory,
             trajectory_joint_names=list(trajectory.joint_names),
         )
         if not ok:
-            goal_handle.canceled()
-            result.error_code = FollowJointTrajectory.Result.INVALID_GOAL
-            result.error_string = "canceled"
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+            else:
+                goal_handle.abort()
+            result.error_code = FollowJointTrajectory.Result.GOAL_TOLERANCE_VIOLATED
+            result.error_string = "motion interrupted or joint target not reached"
             return result
 
         goal_handle.succeed()
@@ -402,6 +431,8 @@ class MujocoSimTaskServer(Node):
                 raise ValueError("point.positions length must match joint_names")
             next_q = qs[-1].copy()
             for name, value in zip(joint_names, point.positions):
+                if not math.isfinite(value):
+                    raise ValueError("trajectory positions must be finite")
                 index = self.joint_names.index(name)
                 next_q[index] = self.joints[index].clamp_ros(float(value))
             t = self._ros_time_to_seconds(point.time_from_start)
@@ -420,15 +451,17 @@ class MujocoSimTaskServer(Node):
         qs: list[np.ndarray],
         times: list[float],
         *,
+        command_stamp,
         goal_handle=None,
         feedback_type=None,
         trajectory_joint_names: list[str] | None = None,
     ) -> bool:
-        if len(qs) < 2 or len(qs) != len(times):
-            return True
+        if not qs or len(qs) != len(times):
+            return False
+        if len(qs) == 1:
+            self._publish_joint_targets(qs[0], command_stamp)
         started = time.monotonic()
         period = 1.0 / self.command_hz
-        self._replay_cancel.clear()
 
         for segment in range(1, len(qs)):
             q0 = qs[segment - 1]
@@ -444,7 +477,7 @@ class MujocoSimTaskServer(Node):
                 ratio = self._clamp((now - t0) / (t1 - t0), 0.0, 1.0)
                 eased = ratio * ratio * (3.0 - 2.0 * ratio)
                 q = q0 + (q1 - q0) * eased
-                self._publish_joint_targets(q)
+                self._publish_joint_targets(q, command_stamp)
                 self._publish_feedback(
                     goal_handle,
                     feedback_type,
@@ -456,6 +489,15 @@ class MujocoSimTaskServer(Node):
                 if ratio >= 1.0:
                     break
                 time.sleep(period)
+        if self.direct:
+            # Targets can lead the physical arm, especially with a slow simulation.
+            deadline = time.monotonic() + 2.
+            while np.max(np.abs(self._current_positions() - qs[-1])) > .003:
+                if (self._replay_cancel.is_set() or time.monotonic() > deadline
+                        or (goal_handle is not None and goal_handle.is_cancel_requested)):
+                    return False
+                time.sleep(period)
+            return not self._replay_cancel.is_set()
         with self._lock:
             self._current_q = qs[-1].copy()
         return True
@@ -472,9 +514,10 @@ class MujocoSimTaskServer(Node):
     ) -> None:
         if goal_handle is None or feedback_type is None:
             return
+        measured = self._current_positions() if self.direct else q
         if feedback_type is MoveToPose:
             feedback = MoveToPose.Feedback()
-            feedback.current_pose = self._pose_from_xyz(self._fk(q))
+            feedback.current_pose = self._tool_pose(measured)
             feedback.progress = self._clamp(elapsed / max(total, 1e-6), 0.0, 1.0)
             feedback.time_elapsed = float(elapsed)
             goal_handle.publish_feedback(feedback)
@@ -487,10 +530,15 @@ class MujocoSimTaskServer(Node):
                 float(q[self.joint_names.index(name)]) for name in trajectory_joint_names
             ]
             point.velocities = [0.0 for _name in trajectory_joint_names]
-            feedback.actual = point
+            feedback.actual = JointTrajectoryPoint()
+            feedback.actual.positions = [
+                float(measured[self.joint_names.index(name)]) for name in trajectory_joint_names
+            ]
             feedback.desired = point
             feedback.error = JointTrajectoryPoint()
-            feedback.error.positions = [0.0 for _name in trajectory_joint_names]
+            feedback.error.positions = [
+                target - actual for target, actual in zip(point.positions, feedback.actual.positions)
+            ]
             goal_handle.publish_feedback(feedback)
 
     def _solve_ik(
@@ -570,9 +618,14 @@ class MujocoSimTaskServer(Node):
             return position_error
         return float(np.hypot(position_error, self.ik_orientation_weight * orientation_error))
 
-    def _fk(self, q: np.ndarray) -> np.ndarray:
-        pos, _mat = self._fk_pose(q)
-        return pos
+    def _tool_pose(self, q: np.ndarray) -> Pose:
+        pos, mat = self._fk_pose(q)
+        pose = self._pose_from_xyz(pos)
+        quat = np.empty(4)
+        mujoco.mju_mat2Quat(quat, mat.ravel())
+        rot = pose.orientation
+        rot.w, rot.x, rot.y, rot.z = quat.tolist()
+        return pose
 
     def _fk_pose(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         self.ik_data.qpos[:] = self.base_qpos
@@ -586,7 +639,14 @@ class MujocoSimTaskServer(Node):
             np.array(self.ik_data.site_xmat[self.tcp_site_id], dtype=np.float64).reshape(3, 3),
         )
 
-    def _publish_joint_targets(self, q: np.ndarray) -> None:
+    def _publish_joint_targets(self, q: np.ndarray, command_stamp) -> None:
+        if self.direct:
+            msg = JointState(name=self.joint_names, position=q.tolist())
+            # A reset can arrive between cancellation polling and publishing.
+            # Stamp the whole command with its start time so physics can discard it.
+            msg.header.stamp = command_stamp
+            self.target_pub.publish(msg)
+            return
         for index, joint in enumerate(self.joints):
             msg = JointMotorCmd()
             msg.mode = 1
@@ -677,7 +737,11 @@ class MujocoSimTaskServer(Node):
 
         self._replay_cancel.set()
         self._replay_cancel = threading.Event()
-        thread = threading.Thread(target=self._replay_samples, args=(samples, self._replay_cancel), daemon=True)
+        thread = threading.Thread(
+            target=self._replay_samples,
+            args=(samples, self._replay_cancel, self.get_clock().now().to_msg()),
+            daemon=True,
+        )
         thread.start()
         response.success = True
         response.message = f"replaying {len(samples)} samples"
@@ -692,7 +756,7 @@ class MujocoSimTaskServer(Node):
         response.message = "record cleared"
         return response
 
-    def _replay_samples(self, samples: list[dict[str, float]], cancel_event: threading.Event) -> None:
+    def _replay_samples(self, samples: list[dict[str, float]], cancel_event: threading.Event, command_stamp) -> None:
         qs = [
             np.array([float(sample.get(name, 0.0)) for name in self.joint_names], dtype=np.float64)
             for sample in samples
@@ -708,7 +772,7 @@ class MujocoSimTaskServer(Node):
                 if cancel_event.is_set():
                     return
                 time.sleep(min(period, max(wait_until - time.monotonic(), 0.0)))
-            self._publish_joint_targets(q)
+            self._publish_joint_targets(q, command_stamp)
 
     def _current_positions(self) -> np.ndarray:
         with self._lock:

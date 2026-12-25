@@ -17,6 +17,8 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import JointState
 import yaml
 
+from .bench_scenes import Scene, apply_scene
+
 
 @dataclass(frozen=True)
 class JointMapping:
@@ -237,8 +239,8 @@ class MujocoReal2Sim(Node):
         return path.resolve()
 
     @classmethod
-    def _load_mujoco_model(cls, path: Path) -> mujoco.MjModel:
-        resolved = cls._xml_with_resolved_mesh_assets(path)
+    def _load_mujoco_model(cls, path: Path, scene: Scene = Scene()) -> mujoco.MjModel:
+        resolved = cls._xml_with_resolved_mesh_assets(path, scene)
         if resolved is None:
             model = mujoco.MjModel.from_xml_path(str(path))
         else:
@@ -343,9 +345,12 @@ class MujocoReal2Sim(Node):
                 model.geom_matid[geom_id] = material_id
 
     @classmethod
-    def _xml_with_resolved_mesh_assets(cls, path: Path) -> tuple[str, dict[str, bytes]] | None:
+    def _xml_with_resolved_mesh_assets(
+        cls, path: Path, scene: Scene = Scene()
+    ) -> tuple[str, dict[str, bytes]] | None:
         tree = ET.parse(path)
         root = tree.getroot()
+        apply_scene(root, scene)
         mesh_elements = root.findall(".//mesh[@file]")
         if not mesh_elements:
             return None

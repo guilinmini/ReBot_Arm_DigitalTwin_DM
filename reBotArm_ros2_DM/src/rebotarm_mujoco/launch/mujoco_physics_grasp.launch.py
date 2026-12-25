@@ -2,7 +2,10 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
+
+from rebotarm_mujoco.bench_scenes import launch_parameters
 
 
 def generate_launch_description():
@@ -34,7 +37,7 @@ def generate_launch_description():
                     [mujoco_share, "config", "joint_map_kinematic.yaml"]
                 ),
             ),
-            DeclareLaunchArgument("target_joint_state_topic", default_value="/rebotarm/joint_states"),
+            DeclareLaunchArgument("target_joint_state_topic", default_value=""),
             DeclareLaunchArgument(
                 "sim_joint_state_topic",
                 default_value="/rebotarm/mujoco/physics_joint_states",
@@ -53,6 +56,10 @@ def generate_launch_description():
                 output="screen",
                 parameters=[
                     {
+                        **launch_parameters(),
+                        "item": LaunchConfiguration("item", default="auto"),
+                        "break_force_n": ParameterValue(LaunchConfiguration("break_force_n", default="10.0"), value_type=float),
+                        "record_dir": ParameterValue(LaunchConfiguration("record_dir", default=""), value_type=str),
                         "model_path": model_path,
                         "joint_map_file": joint_map_file,
                         "target_joint_state_topic": target_joint_state_topic,

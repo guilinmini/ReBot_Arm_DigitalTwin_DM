@@ -302,6 +302,8 @@ ros2 launch rebotarm_mujoco simulation.launch.py use_camera:=false
 
 ### 7. 两指夹爪桌面实验
 
+外部算法和 Agent 可按 [仿真平台使用指南](AGENTS.md) 完成无界面启动、控制验证和试次复位。
+
 在已加载环境的 ROS 工作空间内，启动标准方块场景，等待外部算法控制。仿真和算法使用同一个独立 ROS 域。
 
 ```bash

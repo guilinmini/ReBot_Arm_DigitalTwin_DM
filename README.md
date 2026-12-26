@@ -4,6 +4,8 @@
 
 A ROS 2 + MuJoCo simulation and web control project for the reBot Arm B601-DM (Damiao motor edition).
 
+For headless gripper experiments and external ROS 2 controllers, see the [agent guide (Chinese)](AGENTS.md).
+
 This repository covers the full software stack: arm ROS 2 interface, real-robot driver, Fake Driver, MuJoCo dynamics and grasping, real2sim sync, torque comparison, virtual camera, color detection, Three.js web console, and LLM/MCP control.
 
 ## Hardware Requirements

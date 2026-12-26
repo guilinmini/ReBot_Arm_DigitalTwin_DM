@@ -1,6 +1,6 @@
 # ReBot Arm Digital Twin & Control Stack — B601-DM
 
-> 中文文档：[README_zh.md](./README_zh.md)
+> [Project website](https://guilinmini.github.io/ReBot_Arm_DigitalTwin_DM/?lang=en) · [中文文档](./README_zh.md)
 
 A ROS 2 + MuJoCo simulation and web control project for the reBot Arm B601-DM (Damiao motor edition).
 
@@ -147,7 +147,7 @@ cd ~/ReBot_Arm_DigitalTwin_DM
 ### One-Click Install After Clone (Recommended)
 
 ```bash
-git clone https://github.com/Yang-Ci/ReBot_Arm_DigitalTwin_DM.git
+git clone -b develop https://github.com/guilinmini/ReBot_Arm_DigitalTwin_DM.git
 cd ReBot_Arm_DigitalTwin_DM
 ./setup.sh
 ./rebotarm doctor

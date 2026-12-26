@@ -1,6 +1,6 @@
 # ReBot Arm 数字孪生与控制平台 — B601-DM
 
-> English: [README.md](./README.md)
+> [项目主页](https://guilinmini.github.io/ReBot_Arm_DigitalTwin_DM/) · [English](./README.md)
 
 面向 reBot Arm B601-DM（达妙电机版）的 ROS 2 + MuJoCo 仿真与网页控制项目。
 
@@ -145,7 +145,7 @@ cd ~/ReBot_Arm_DigitalTwin_DM
 ### 克隆后一键安装（推荐）
 
 ```bash
-git clone https://github.com/Yang-Ci/ReBot_Arm_DigitalTwin_DM.git
+git clone -b develop https://github.com/guilinmini/ReBot_Arm_DigitalTwin_DM.git
 cd ReBot_Arm_DigitalTwin_DM
 ./setup.sh
 ./rebotarm doctor
